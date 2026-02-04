@@ -31,7 +31,7 @@ player = mpv.MPV(
 
 class Media:
     """ Parent class for all media types """
-    def __init__(self, name, runtime, count, filepath):
+    def __init__(self, name: str, runtime: str, count: int, filepath: str) -> None:
         self.name = name
         self.runtime = runtime
         self.count = count
@@ -48,7 +48,7 @@ class Media:
 
 def unpack_comm(comm):
     """ Unpacks tuple and returns Media class object"""
-    id, tags, runtime, count, filepath = comm
+    id, tags, runtime, count, lastplayed, filepath = comm
     return Media("commercial", runtime, count, filepath)
 
 def unpack_episode(episode):
@@ -129,7 +129,6 @@ def get_commercial(comm_number):
         # Get all commercials with this count
         cursor.execute(f'SELECT * FROM COMMERCIALS WHERE Count = {count}')
         lc_comms = cursor.fetchall()
-        # console.print(f'Grabbed [bold green]{len(lc_comms)}[/bold green] commercials for {count} count')
 
         random.shuffle(lc_comms)
     conn.close()
@@ -142,8 +141,7 @@ def update_last_played(media):
     elif 'movies' in media.filepath:
         table = 'MOVIES'
     else:
-        raise ValueError(f'Media {media.filepath} does not have proper table flag')
-        return
+        table = 'COMMERCIALS'
 
     now_stamp = datetime.strftime(datetime.now(), '%Y-%m-%d %H:%M:%S')
 
@@ -177,6 +175,7 @@ def build_block(marker):
                 temp_media.start = marker
                 temp_media.end = marker + timedelta(seconds=float(temp_media.runtime))
                 media_list.append(temp_media)
+                update_last_played(temp_media)
 
             if 'tv' in media:
                 temp_media = unpack_episode(media)
@@ -201,11 +200,11 @@ def build_block(marker):
                 temp_media.start = marker
                 temp_media.end = marker + timedelta(seconds=float(temp_media.runtime))
                 media_list.append(temp_media)
+                update_last_played(temp_media)
 
     for item in media_list:
         block_time += float(item.runtime)
     block_time = round(block_time, 2)
-    # console.print(f'Block Time: {block_time}')
 
     return media_list
 
