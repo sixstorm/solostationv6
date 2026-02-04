@@ -1,0 +1,11 @@
+[project]
+name = "solostationv6"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "dotenv>=0.9.9",
+    "python-mpv>=1.0.8",
+    "rich>=14.3.1",
+]
