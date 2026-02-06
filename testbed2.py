@@ -4,6 +4,8 @@ import random
 import time
 import mpv
 from datetime import datetime, timedelta
+from statistics import mean
+from math import log
 from dotenv import load_dotenv
 from rich.console import Console
 from rich.progress import Progress, SpinnerColumn
@@ -60,19 +62,26 @@ class Episode(Media):
         self.score = 0
 
     def calc_score(self, total_episodes) -> None:
-        if self.last_played == None:
-            recency_bonus = 1.0
-            hours_since_last_played = 0
+        if self.last_played is None:
+            age = 24
         else:
-            hours_since_last_played = (datetime.now() - datetime.strptime(self.last_played, '%Y-%m-%d %H:%M:%S')).total_seconds() / 3600
-            recency_bonus = min(hours_since_last_played / 24, 7)
-        self.score = (total_episodes * 1.0) - (recency_bonus * 0.8)
+            age = (datetime.now() - datetime.strptime(self.last_played, '%Y-%m-%d %H:%M:%S')).total_seconds() / 3600
+
+        self.score = age - total_episodes * 4
+
+        # if self.last_played == None:
+        #     recency_bonus = 0
+        #     hours_since_last_played = 0
+        # else:
+        #     hours_since_last_played = (datetime.now() - datetime.strptime(self.last_played, '%Y-%m-%d %H:%M:%S')).total_seconds() / 3600
+        #     recency_bonus = min(hours_since_last_played / 24, 7)
+        # self.score = (total_episodes * 1.0) - (recency_bonus * 0.8)
 
     def __str__(self) -> str:
         return f'\nEPISODE:\nName: {self.name}\nRuntime: {self.runtime}\nCount: {self.count}\nFilepath: {self.filepath}\nStart: {self.start}\nEnd: {self.end}\nScore: {self.score}\n'
 
     def __repr__(self) -> str:
-        return f'\nEPISODE:\nFilepath: {self.filepath} - Start: {self.start} - End: {self.end}'
+        return f'\nEPISODE:\nFilepath: {self.filepath} - LP: {self.last_played} - Start: {self.start} - End: {self.end}'
 
 class Movie(Media):
     """ Movie Class """
@@ -154,7 +163,7 @@ def get_commercials():
     return comms
 
 def update_last_played(media):
-    """ Updates LastPlayed column in Database when item is selected """
+    """ Updates LastPlayed and Count column in Database when item is selected """
     if isinstance(media, Episode):
         table = 'TV'
     if isinstance(media, Movie):
@@ -167,8 +176,11 @@ def update_last_played(media):
     with sqlite3.connect(database) as conn:
         cursor = conn.cursor()
         cursor.execute(f'UPDATE {table} SET LastPlayed = "{now_stamp}" WHERE Filepath = "{media.filepath}"')
+        cursor.execute(f'UPDATE {table} SET Count = Count + 1 WHERE Filepath = "{media.filepath}"')
         conn.commit()
     conn.close()
+
+
     
 def build_block(marker):
     """ Build a single block of programming """
@@ -225,21 +237,86 @@ def build_block(marker):
 
     return media_list
 
+# def score_show(episodes):
+#     last_played_times = [
+#         datetime.strptime(ep.last_played, '%Y-%m-%d %H:%M:%S') for ep in episodes if ep.last_played
+#     ]
+
+#     if not last_played_times:
+#         return 100
+
+#     hours = (datetime.now() - max(last_played_times)).total_seconds() / 3600
+#     return hours - len(episodes) * 2
+
+def score_series():
+    episodes = get_episodes()
+
+    series_names = set([s.show_name for s in episodes])
+    series_metadata = []
+    for series in series_names:
+        series_episodes_lp = [ep for ep in episodes if ep.show_name == series and ep.last_played]
+        series_metadata.append({
+            'name': series,
+            'count': len(series_episodes_lp),
+            'total_episodes': len([ep for ep in episodes if ep.show_name == series]),
+            'lpe': sorted(series_episodes_lp, key=lambda e: e.last_played)[0]
+        })
+
+    # console.print(series_metadata)
+
+    # Score
+    now = datetime.now()
+    for series in series_metadata:
+        lpe_hours = (datetime.strptime(series['lpe'].last_played, '%Y-%m-%d %H:%M:%S') - now).total_seconds()
+        console.print(f'{lpe_hours=}')
+        series['recency_score'] = 48 / (lpe_hours + 1)
+        avg_count = mean(ep.count for ep in episodes if ep.show_name == series['name'])
+        series['exposure_score'] = log(avg_count + 1) * 2
+        series['size_score'] = log(series['total_episodes'] + 1)
+        series['total_score'] = series['recency_score'] + series['exposure_score'] + series['size_score']
+    
+    console.print(series_metadata)
+
+    selected_series = min(series_metadata, key=lambda x:x['total_score'])
+    console.print(f'I should select series {selected_series["name"]}')
+
 
 if __name__ == "__main__":
+
+    score_series()
+    exit()
+
     # Get all episodes
     episodes = get_episodes()
 
-    # Calculate score for each episode
-    for episode in episodes:
+    # Gather episode count per series and generate score
+    series_names = set([s.show_name for s in episodes])
+    series_metadata = []
+    for series in series_names:
+        series_metadata.append({
+            "name": series,
+            "count": len([e for e in episodes if e.show_name == series]),
+            "score": score_show([e for e in episodes if e.show_name == series])
+        })
+    console.print(series_metadata)
+
+    # Choose series based on series score
+    chosen_series = min(series_metadata, key=lambda e: e["score"])
+    console.print(f'I should choose an episode from {chosen_series["name"]}')
+
+    # Calculate score for each episode belonging to chosen series
+    for episode in [e for e in episodes if e.show_name == chosen_series['name']]:
         total_episode_count = len([e for e in episodes if e.show_name == episode.show_name])
         episode.calc_score(total_episode_count)
-        # console.print(f'{episode.name}: {episode.score}')
-    update_last_played(episodes[0])
-    console.print(episodes[0])
-    # console.print(min(episodes, key=lambda x: x.score))
-    
 
+    # Choose episodes bsed on episode scores for chosen series
+    episode = max([epi for epi in episodes if epi.score], key=lambda e: e.score)
+
+    # Update Last Player and Count attributes
+    update_last_played(episode)
+    console.print(episode)
+    
+#############
 
     # movies = get_movies()
     # console.print(movies[0])
