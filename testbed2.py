@@ -1,14 +1,15 @@
 import sqlite3
 import os
 import random
+import math
 import time
 import mpv
 from datetime import datetime, timedelta
 from statistics import mean
-from math import log
 from dotenv import load_dotenv
 from rich.console import Console
 from rich.progress import Progress, SpinnerColumn
+from rich.table import Table
 
 # Rich Console
 console = Console()
@@ -59,26 +60,10 @@ class Episode(Media):
         self.overview = overview
         self.tvdb_id = tvdb_id
         self.chapters = chapters
-        self.score = 0
-
-    def calc_score(self, total_episodes) -> None:
-        if self.last_played is None:
-            age = 24
-        else:
-            age = (datetime.now() - datetime.strptime(self.last_played, '%Y-%m-%d %H:%M:%S')).total_seconds() / 3600
-
-        self.score = age - total_episodes * 4
-
-        # if self.last_played == None:
-        #     recency_bonus = 0
-        #     hours_since_last_played = 0
-        # else:
-        #     hours_since_last_played = (datetime.now() - datetime.strptime(self.last_played, '%Y-%m-%d %H:%M:%S')).total_seconds() / 3600
-        #     recency_bonus = min(hours_since_last_played / 24, 7)
-        # self.score = (total_episodes * 1.0) - (recency_bonus * 0.8)
+        self.age = 0 
 
     def __str__(self) -> str:
-        return f'\nEPISODE:\nName: {self.name}\nRuntime: {self.runtime}\nCount: {self.count}\nFilepath: {self.filepath}\nStart: {self.start}\nEnd: {self.end}\nScore: {self.score}\n'
+        return f'\nEPISODE:\nName: {self.name}\nRuntime: {self.runtime}\nCount: {self.count}\nFilepath: {self.filepath}\nStart: {self.start}\nEnd: {self.end}\nLP: {self.last_played}\nAge: {self.age}\n'
 
     def __repr__(self) -> str:
         return f'\nEPISODE:\nFilepath: {self.filepath} - LP: {self.last_played} - Start: {self.start} - End: {self.end}'
@@ -123,31 +108,68 @@ def unpack_movie(movie) -> Movie:
     id, name, overview, tvdb_id, tags, runtime, chapters, count, last_played, filepath = movie
     return Movie(name, overview, tvdb_id, tags, runtime, chapters, count, last_played, filepath)
 
-def get_episodes():
-    """ Returns all episodes from the DB """
+class MediaRepo:
+    def __init__(self, db_path=database):
+        self.conn = sqlite3.connect(db_path)
 
-    # Read in all TV episodes, sorted by Count, shuffle results
-    with sqlite3.connect(database) as conn:
-        cursor = conn.cursor()
-        cursor.execute('SELECT * FROM TV ORDER BY Count')
-        episodes_from_db = cursor.fetchall()
-    conn.close()
+    def _get_cursor(self):
+        return self.conn.cursor()
 
-    episodes = [unpack_episode(e) for e in episodes_from_db]
-    return episodes
+    def get_episodes(self):
+        cur = self._get_cursor()
+        cur.execute('SELECT * FROM TV ORDER BY Count')
+        return [unpack_episode(epi) for epi in cur.fetchall()]
 
-def get_movies():
-    """ Returns all movies from the DB """
+    def get_movies(self):
+        cur = self._get_cursor()
+        cur.execute('SELECT * FROM MOVIES ORDER BY Count')
+        return [unpack_movie(movie) for movie in cur.fetchall()]
 
-    # Read in all movies, sorted by Count, shuffle results
-    with sqlite3.connect(database) as conn:
-        cursor = conn.cursor()
-        cursor.execute('SELECT * FROM MOVIES ORDER BY Count')
-        movies_from_db = cursor.fetchall()
-    conn.close()
+    def get_commercials(self):
+        cur = self._get_cursor()
+        cur.execute('SELECT * FROM COMMERCIALS ORDER BY Count')
+        return [unpack_comm(comm) for comm in cur.fetchall()]
 
-    movies = [unpack_movie(m) for m in movies_from_db]
-    return movies
+    def update_media_count(self, media):
+        if isinstance(media, Episode):
+            table = 'TV'
+
+        now_stamp = datetime.strftime(datetime.now(), '%Y-%m-%d %H:%M:%S')
+
+        cur = self._get_cursor()
+        cur.execute(f'UPDATE {table} SET LastPlayed = "{now_stamp}" WHERE Filepath = "{media.filepath}"')
+        cur.execute(f'UPDATE {table} SET Count = Count + 1 WHERE Filepath = "{media.filepath}"')
+        self.conn.commit()
+
+        cur.execute(f'SELECT ShowName,Count,LastPlayed FROM TV WHERE Filepath = "{media.filepath}"')
+        console.print(cur.fetchall())
+
+
+# def get_episodes():
+#     """ Returns all episodes from the DB """
+
+#     # Read in all TV episodes, sorted by Count, shuffle results
+#     with sqlite3.connect(database) as conn:
+#         cursor = conn.cursor()
+#         cursor.execute('SELECT * FROM TV ORDER BY Count')
+#         episodes_from_db = cursor.fetchall()
+#     conn.close()
+
+#     episodes = [unpack_episode(e) for e in episodes_from_db]
+#     return episodes
+
+# def get_movies():
+#     """ Returns all movies from the DB """
+
+#     # Read in all movies, sorted by Count, shuffle results
+#     with sqlite3.connect(database) as conn:
+#         cursor = conn.cursor()
+#         cursor.execute('SELECT * FROM MOVIES ORDER BY Count')
+#         movies_from_db = cursor.fetchall()
+#     conn.close()
+
+#     movies = [unpack_movie(m) for m in movies_from_db]
+#     return movies
 
 def get_commercials():
     """ Returns all commercials from the DB """
@@ -175,8 +197,6 @@ def update_last_played(media):
 
     with sqlite3.connect(database) as conn:
         cursor = conn.cursor()
-        cursor.execute(f'UPDATE {table} SET LastPlayed = "{now_stamp}" WHERE Filepath = "{media.filepath}"')
-        cursor.execute(f'UPDATE {table} SET Count = Count + 1 WHERE Filepath = "{media.filepath}"')
         conn.commit()
     conn.close()
 
@@ -237,17 +257,6 @@ def build_block(marker):
 
     return media_list
 
-# def score_show(episodes):
-#     last_played_times = [
-#         datetime.strptime(ep.last_played, '%Y-%m-%d %H:%M:%S') for ep in episodes if ep.last_played
-#     ]
-
-#     if not last_played_times:
-#         return 100
-
-#     hours = (datetime.now() - max(last_played_times)).total_seconds() / 3600
-#     return hours - len(episodes) * 2
-
 def score_series():
     episodes = get_episodes()
 
@@ -275,46 +284,166 @@ def score_series():
         series['size_score'] = log(series['total_episodes'] + 1)
         series['total_score'] = series['recency_score'] + series['exposure_score'] + series['size_score']
     
-    console.print(series_metadata)
+    # console.print(series_metadata)
 
     selected_series = min(series_metadata, key=lambda x:x['total_score'])
-    console.print(f'I should select series {selected_series["name"]}')
+    return selected_series['name']
 
+def organize_series():
+    episodes = get_episodes()
+    series_metadata = []
+    show_names = list(set([epi.show_name for epi in episodes]))
+    for show_name in show_names:
+        series_metadata.append(
+            {
+                'name': show_name,
+                'total_episodes': len([epi for epi in episodes if epi.show_name == show_name]),
+            }
+        )
+
+def hours_since(last_played: str) -> float:
+    if last_played is None:
+        # return float('inf')
+        return 0
+    return (datetime.now() - datetime.strptime(
+        last_played, '%Y-%m-%d %H:%M:%S'
+    )).total_seconds() / 3600
+
+def collect_series_data(episodes: list) -> list:
+    # Collect series data
+    all_series_names = list(set([epi.show_name for epi in episodes]))
+    all_series_data = []
+    for series in all_series_names:
+        # Determine latest played episode
+        all_episodes = [epi for epi in episodes if epi.show_name == series and epi.last_played is not None]
+        if all_episodes:
+            lpe_episode = min(all_episodes, key=lambda e: e.last_played)
+            hours= hours_since(lpe_episode.last_played)
+            # console.print(f'Show {series} - {hours}')
+        else:
+            hours = 0
+
+        all_series_data.append({
+            'name': series,
+            'unplayed_count': len([epi for epi in episodes if epi.show_name == series and epi.last_played is None]),
+            'played_count': len([epi for epi in episodes if epi.show_name == series and epi.last_played is not None]),
+            'latest_played': hours
+        })
+
+    return all_series_data
+
+def select_series(all_series_data: list):
+    # Choose a series
+    UNPLAYED_FACTOR = 0.5
+    AGE_FACTOR = 1.0
+    series_weights = {
+        'Seinfeld': 1.0,
+        'Scrubs': 1.0,
+        'The Simpsons': 0.5,
+        'The Fresh Prince of Bel Air': 1.5,
+        'Friends': 1.5,
+        'The Golden Girls': 2
+    }
+    weights = []
+    series_list = []
+
+    for s in all_series_data:
+        unplayed_weight = math.log1p(s['unplayed_count']) * UNPLAYED_FACTOR
+        age_weight = (s['latest_played'] / 24) * AGE_FACTOR
+        weight = (unplayed_weight + age_weight) * series_weights[s['name']]
+        weights.append(weight)
+        series_list.append(s)
+
+    console.print(weights)
+    return random.choices(series_list, weights=weights, k=1)[0]
+
+def select_episode(all_episodes: list) -> Episode:
+    UNPLAYED_WEIGHT = 20
+    AGE_FACTOR = 1.0
+    episode_weights = []
+
+    for epi in all_episodes:
+        weight = (UNPLAYED_WEIGHT if epi.last_played else UNPLAYED_WEIGHT * 10) + (AGE_FACTOR * hours_since(epi.last_played))
+        episode_weights.append(weight)
+    
+    return random.choices(all_episodes, weights=episode_weights, k=1)[0]
+        
 
 if __name__ == "__main__":
+    # Create media repository
+    repo = MediaRepo()
 
-    score_series()
-    exit()
+    # Create marker
+    today = datetime.now()
+    start_time = today.replace(hour=0,minute=0,second=0,microsecond=0)
+    cut_time = today.replace(hour=12,minute=0,second=0,microsecond=0)
+    marker = start_time
+    total_time = (cut_time - marker).seconds
+    final_schedule = []
 
-    # Get all episodes
-    episodes = get_episodes()
+    while marker < cut_time:
+        # Get all episodes and select a series
+        episodes = repo.get_episodes()
+        all_series_data = collect_series_data(episodes)
+        series_chosen = select_series(all_series_data)
+        console.print(series_chosen)
 
-    # Gather episode count per series and generate score
-    series_names = set([s.show_name for s in episodes])
-    series_metadata = []
-    for series in series_names:
-        series_metadata.append({
-            "name": series,
-            "count": len([e for e in episodes if e.show_name == series]),
-            "score": score_show([e for e in episodes if e.show_name == series])
-        })
-    console.print(series_metadata)
+        # Choose an episode from the chosen series
+        all_episodes = [epi for epi in episodes if epi.show_name == series_chosen['name']]
+        episode_chosen = select_episode(all_episodes)
+        final_schedule.append(episode_chosen)
 
-    # Choose series based on series score
-    chosen_series = min(series_metadata, key=lambda e: e["score"])
-    console.print(f'I should choose an episode from {chosen_series["name"]}')
+        # Update database
+        repo.update_media_count(episode_chosen)
+        
+        # Update marker
+        marker += timedelta(seconds=float(episode_chosen.runtime))
 
-    # Calculate score for each episode belonging to chosen series
-    for episode in [e for e in episodes if e.show_name == chosen_series['name']]:
-        total_episode_count = len([e for e in episodes if e.show_name == episode.show_name])
-        episode.calc_score(total_episode_count)
+    table = Table(title='Schedule')
+    table.add_column('Show')
+    table.add_column('Season')
+    table.add_column('Episode')
+    table.add_column('Count')
+    for epi in final_schedule:
+        table.add_row(epi.show_name, str(epi.season), str(epi.episode), str(epi.count))
+    console.print(table)
 
-    # Choose episodes bsed on episode scores for chosen series
-    episode = max([epi for epi in episodes if epi.score], key=lambda e: e.score)
 
-    # Update Last Player and Count attributes
-    update_last_played(episode)
-    console.print(episode)
+
+
+    # series_last_played = {}
+
+    # Organizing episodes
+    # organize_series()
+
+    # Calculate hours since last played, store in Age attribute
+    # for epi in episodes:
+    #     series = epi.show_name
+    #     if epi.last_played:
+    #         epi.age = hours_since(epi.last_played)
+    #     if epi.age < 72:
+    #         stale.append(epi)
+    #     elif epi.age < 24:
+    #         okay.append(epi)
+    #     else:
+    #         fresh.append(epi)
+
+    #     series_last_played[epi.show_name] = min(series_last_played.get(epi.show_name, float('inf')), epi.age)
+    # console.print(f'Stale: {len(stale)}')
+    # console.print(f'Okay: {len(okay)}')
+    # console.print(f'Fresh: {len(fresh)}')
+    
+    # chosen_series = random.choice(series_names)
+    # console.print(f'Series {chosen_series} chosen')
+
+    # chosen_episode = random.choice([epi for epi in episodes if epi.show_name == chosen_series])
+    # update_last_played(chosen_episode)
+
+
+    # For each "block", do a dice roll
+    # Values will decide 1 episode per series, back to back, or mini-marathon
+
+
     
 #############
 
