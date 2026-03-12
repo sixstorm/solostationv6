@@ -4,6 +4,7 @@ import random
 import math
 import time
 import mpv
+import json
 from datetime import datetime, timedelta
 from statistics import mean
 from dotenv import load_dotenv
@@ -16,13 +17,14 @@ console = Console()
 
 # Load local env variables
 load_dotenv()
-
-database = os.getenv("CATALOG_DB")
+database = os.getenv('CATALOG_DB')
+schedule_output = os.getenv('SCHEDULE_OUTPUT')
 
 # MPV
 player = mpv.MPV(
     sub="no",
     vo="gpu",
+    gpu_api="opengl",
     gpu_context="drm",
     hwdec="drm-copy",
     input_default_bindings=True,
@@ -133,6 +135,8 @@ class MediaRepo:
     def update_media_count(self, media):
         if isinstance(media, Episode):
             table = 'TV'
+        if isinstance(media, Commercial):
+            table = 'COMMERCIALS'
 
         now_stamp = datetime.strftime(datetime.now(), '%Y-%m-%d %H:%M:%S')
 
@@ -142,7 +146,6 @@ class MediaRepo:
         self.conn.commit()
 
         cur.execute(f'SELECT ShowName,Count,LastPlayed FROM TV WHERE Filepath = "{media.filepath}"')
-        console.print(cur.fetchall())
 
 
 # def get_episodes():
@@ -213,7 +216,6 @@ def build_block(marker):
     comm_number = random.randint(3,5)
     media_choice = random.choices(['episode', 'movie'], weights=[50, 20])
 
-    # console.print(f'Playing {played_first}, {media_choice}')
     chosen_commercials = get_commercial(comm_number)
     media = episodes[0] if media_choice[0] == 'episode' else movies[0]
     
@@ -257,38 +259,6 @@ def build_block(marker):
 
     return media_list
 
-def score_series():
-    episodes = get_episodes()
-
-    series_names = set([s.show_name for s in episodes])
-    series_metadata = []
-    for series in series_names:
-        series_episodes_lp = [ep for ep in episodes if ep.show_name == series and ep.last_played]
-        series_metadata.append({
-            'name': series,
-            'count': len(series_episodes_lp),
-            'total_episodes': len([ep for ep in episodes if ep.show_name == series]),
-            'lpe': sorted(series_episodes_lp, key=lambda e: e.last_played)[0]
-        })
-
-    # console.print(series_metadata)
-
-    # Score
-    now = datetime.now()
-    for series in series_metadata:
-        lpe_hours = (datetime.strptime(series['lpe'].last_played, '%Y-%m-%d %H:%M:%S') - now).total_seconds()
-        console.print(f'{lpe_hours=}')
-        series['recency_score'] = 48 / (lpe_hours + 1)
-        avg_count = mean(ep.count for ep in episodes if ep.show_name == series['name'])
-        series['exposure_score'] = log(avg_count + 1) * 2
-        series['size_score'] = log(series['total_episodes'] + 1)
-        series['total_score'] = series['recency_score'] + series['exposure_score'] + series['size_score']
-    
-    # console.print(series_metadata)
-
-    selected_series = min(series_metadata, key=lambda x:x['total_score'])
-    return selected_series['name']
-
 def organize_series():
     episodes = get_episodes()
     series_metadata = []
@@ -319,7 +289,6 @@ def collect_series_data(episodes: list) -> list:
         if all_episodes:
             lpe_episode = min(all_episodes, key=lambda e: e.last_played)
             hours= hours_since(lpe_episode.last_played)
-            # console.print(f'Show {series} - {hours}')
         else:
             hours = 0
 
@@ -354,7 +323,6 @@ def select_series(all_series_data: list):
         weights.append(weight)
         series_list.append(s)
 
-    console.print(weights)
     return random.choices(series_list, weights=weights, k=1)[0]
 
 def select_episode(all_episodes: list) -> Episode:
@@ -374,138 +342,119 @@ if __name__ == "__main__":
     repo = MediaRepo()
 
     # Create marker
-    today = datetime.now()
-    start_time = today.replace(hour=0,minute=0,second=0,microsecond=0)
-    cut_time = today.replace(hour=12,minute=0,second=0,microsecond=0)
-    marker = start_time
-    total_time = (cut_time - marker).seconds
+    now = datetime.now()
+    # start_time = today.replace(hour=0,minute=0,second=0,microsecond=0)
+    # cut_time = today.replace(hour=12,minute=0,second=0,microsecond=0)
+    start_time = now
+    cut_time = start_time + timedelta(days=2)
+    marker = now
     final_schedule = []
+    schedule_json = []
 
-    while marker < cut_time:
-        # Get all episodes and select a series
-        episodes = repo.get_episodes()
-        all_series_data = collect_series_data(episodes)
-        series_chosen = select_series(all_series_data)
-        console.print(series_chosen)
+    console.print(f'Schedule range: {start_time} -> {cut_time}')
 
-        # Choose an episode from the chosen series
-        all_episodes = [epi for epi in episodes if epi.show_name == series_chosen['name']]
-        episode_chosen = select_episode(all_episodes)
-        final_schedule.append(episode_chosen)
+    # Test if schedule has future items to be played, else create a new schedule
+    if os.path.exists(schedule_output):
+        # Import current JSON file
+        with open(schedule_output, 'r') as file:
+            current_schedule = json.load(file)
 
-        # Update database
-        repo.update_media_count(episode_chosen)
+        # Check to see if any item in current_schedule is scheduled before start_time (now)
+        current_items = [i for i in current_schedule if datetime.strptime(i['End'], '%Y-%m-%d %H:%M:%S.%f') > start_time]
+        if current_items:
+            console.print(f'Current schedule is valid with {len(current_items)} items!')
+
+            # Read JSON -> final_schedule
+            for item in current_items:
+                schedule_json.append(item)
+    else:
+        console.print('Need to create a new schedule')
+
+        # Create schedule
+        while marker < cut_time:
+            # Get all episodes and select a series
+            episodes = repo.get_episodes()
+            all_series_data = collect_series_data(episodes)
+            series_chosen = select_series(all_series_data)
+
+            # Choose an episode from the chosen series
+            all_episodes = [epi for epi in episodes if epi.show_name == series_chosen['name']]
+            episode_chosen = select_episode(all_episodes)
+            episode_chosen.start = marker
+            marker += timedelta(seconds=float(episode_chosen.runtime))
+            episode_chosen.end = marker
+            final_schedule.append(episode_chosen)
+
+            # Update database with episode metrics
+            repo.update_media_count(episode_chosen)
+
+            # Select random number of commercials and add to final schedule
+            commercials = repo.get_commercials()
+            comm_number = random.randint(2,5)
+            comms_chosen = random.sample(commercials, comm_number)
+            for comm in comms_chosen:
+                comm.start = marker
+                marker += timedelta(seconds=float(episode_chosen.runtime))
+                comm.end = marker
+                final_schedule.append(comm)
+                repo.update_media_count(comm)
+
+        # Export schedule to JSON
+        for epi in final_schedule:
+            if isinstance(epi, Episode):
+                epi_json = {
+                    'ShowName': epi.show_name,
+                    'Season': epi.season,
+                    'Episode': epi.episode,
+                    'Count': epi.count,
+                    'Filepath': epi.filepath,
+                    'Start': str(epi.start),
+                    'End': str(epi.end)
+                }
+            if isinstance(epi, Commercial):
+                epi_json = {
+                    'ShowName': 'Commercial',
+                    'Season': None,
+                    'Episode': None,
+                    'Count': epi.count,
+                    'Filepath': epi.filepath,
+                    'Start': str(epi.start),
+                    'End': str(epi.end)
+                }
+            schedule_json.append(epi_json)
         
-        # Update marker
-        marker += timedelta(seconds=float(episode_chosen.runtime))
+        # Remove schedule JSON file and export schedule
+        if os.path.exists(schedule_output):
+            os.remove(schedule_output)
+        with open(schedule_output, 'a') as file:
+            json.dump(schedule_json, file, indent=4)
 
+    # Output table of scheduled items on-screen
     table = Table(title='Schedule')
     table.add_column('Show')
     table.add_column('Season')
     table.add_column('Episode')
     table.add_column('Count')
+    table.add_column('Start')
+    table.add_column('End')
     for epi in final_schedule:
-        table.add_row(epi.show_name, str(epi.season), str(epi.episode), str(epi.count))
-    console.print(table)
+        if isinstance(epi, Episode):
+            table.add_row(epi.show_name, str(epi.season), str(epi.episode), str(epi.count), str(epi.start), str(epi.end))
+        elif isinstance(epi, Commercial):
+            table.add_row('Commercial', None, None, str(epi.count), str(epi.start), str(epi.end))
+    # console.print(table)
 
+    # Add all items to the MPV playlist
+    for item in schedule_json:
+        player.playlist_append(item['Filepath'])
+    player.playlist_pos = 0
+    console.print(f'{player.playlist_pos}/{player.playlist_count}')
 
+    player.wait_until_playing()
 
-
-    # series_last_played = {}
-
-    # Organizing episodes
-    # organize_series()
-
-    # Calculate hours since last played, store in Age attribute
-    # for epi in episodes:
-    #     series = epi.show_name
-    #     if epi.last_played:
-    #         epi.age = hours_since(epi.last_played)
-    #     if epi.age < 72:
-    #         stale.append(epi)
-    #     elif epi.age < 24:
-    #         okay.append(epi)
-    #     else:
-    #         fresh.append(epi)
-
-    #     series_last_played[epi.show_name] = min(series_last_played.get(epi.show_name, float('inf')), epi.age)
-    # console.print(f'Stale: {len(stale)}')
-    # console.print(f'Okay: {len(okay)}')
-    # console.print(f'Fresh: {len(fresh)}')
-    
-    # chosen_series = random.choice(series_names)
-    # console.print(f'Series {chosen_series} chosen')
-
-    # chosen_episode = random.choice([epi for epi in episodes if epi.show_name == chosen_series])
-    # update_last_played(chosen_episode)
-
-
-    # For each "block", do a dice roll
-    # Values will decide 1 episode per series, back to back, or mini-marathon
-
-
-    
-#############
-
-    # movies = get_movies()
-    # console.print(movies[0])
-    # commercials = get_commercials()
-    # console.print(commercials[0])
-
-
-
-    # """ Builds programming blocks and appends to MPV's playlist for playback """
-    # today = datetime.now()
-    # start_time = today.replace(hour=0,minute=0,second=0,microsecond=0)
-    # cut_time = today.replace(hour=23,minute=0,second=0,microsecond=0)
-    # marker = start_time
-    # total_time = (cut_time - marker).seconds
-    # final_schedule = []
-
-    # with Progress() as p:
-    #     task = p.add_task('Building schedule...', total=total_time)
-
-    #     while marker < cut_time:
-    #         for item in build_block(marker):
-    #             final_schedule.append(item)
-    #             marker += timedelta(seconds=float(item.runtime))
-    #         p.update(
-    #             task,
-    #             completed = (marker - start_time).seconds
-    #         )
-    #     p.update(
-    #         task,
-    #         completed = (marker - start_time).seconds
-    #     )
-
-    # now = datetime.now()
-    # playing_now = [item for item in final_schedule if item.start <= now and item.end > now][0]
-    # console.print(f'{playing_now=}')
-
-    # # Where do we advance to?
-    # skip_time = now - playing_now.start
-
-    # # Add all items to the MPV playlist
-    # for item in final_schedule:
-    #     player.playlist_append(item.filepath)
-
-    # # What playlist position is this file?
-    # console.print(f'Playlist pos should be {final_schedule.index(playing_now)}')
-    # for index, item in enumerate(player.playlist):
-    #     if item.get('filename') == playing_now.filepath:
-    #         console.print(f'MPV says PN should be playlist position {index}')
-    #         # Go to playlist pos
-    #         player.playlist_pos = index
-    #         break
-
-    # # Start playback and then seek
-    # skip_time_seconds = int(skip_time.total_seconds())
-    # player.wait_until_playing()
-    # player.command('seek', skip_time_seconds, 'absolute+exact')
-
-    # try:
-    #     while True:
-    #         time.sleep(1)
-    # except KeyboardInterrupt:
-    #     console.print('MPV Shutting Down...')
-    #     player.terminate()
+    try:
+        while True:
+            time.sleep(1)
+    except KeyboardInterrupt:
+        console.print('MPV Shutting Down...')
+        player.terminate()
